@@ -22,7 +22,8 @@ import setup_check as sc
 from ui_theme import C
 
 SEV_COLOR = {"ok": C["success"], "fail": C["danger"], "loss": C["danger"],
-             "warn": C["warn"], "info": C["accent"]}
+             "warn": C["warn"], "info": C["aux"]}
+SEV_FG = {"ok": C["ink"], "fail": "#ffffff", "loss": "#ffffff", "warn": C["ink"], "info": C["ink"]}
 SEV_ICON = {"ok": "✓", "fail": "✗", "loss": "✗", "warn": "!", "info": "i"}
 
 
@@ -46,7 +47,7 @@ def _chip(sev: str) -> QLabel:
     lbl = QLabel(SEV_ICON[sev])
     lbl.setFixedSize(24, 24)
     lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    lbl.setStyleSheet(f"background:{SEV_COLOR[sev]}; color:white; border-radius:12px; font-weight:bold;")
+    lbl.setStyleSheet(f"background:{SEV_COLOR[sev]}; color:{SEV_FG[sev]}; border-radius:12px; font-weight:bold;")
     return lbl
 
 
@@ -74,7 +75,7 @@ class SetupTab(QWidget):
         self._checks: list[sc.Check] = []
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(10)
 
         top = QHBoxLayout()
@@ -82,8 +83,8 @@ class SetupTab(QWidget):
         f = QFont(); f.setPointSize(12); f.setBold(True)
         self._summary.setFont(f)
         top.addWidget(self._summary, 1)
-        self._btn_recheck = QPushButton("↻  Re-check")
-        self._btn_fix_all = QPushButton("🛠  Fix all")
+        self._btn_recheck = QPushButton("Check again")
+        self._btn_fix_all = QPushButton("Fix all")
         self._btn_fix_all.setProperty("variant", "primary")
         self._btn_recheck.clicked.connect(self.recheck)
         self._btn_fix_all.clicked.connect(self._fix_all)
@@ -138,11 +139,11 @@ class SetupTab(QWidget):
         n_fail = sum(c.status == "fail" for c in checks)
         n_warn = sum(c.status == "warn" for c in checks)
         if n_fail:
-            text, col = f"✗  {n_fail} item(s) need setup", C["danger"]
+            text, col = f"{n_fail} item{'s' * (n_fail != 1)} to set up", C["danger_txt"]
         elif n_warn:
-            text, col = f"!  Ready — {n_warn} suggestion(s)", C["warn"]
+            text, col = f"Ready, with {n_warn} suggestion{'s' * (n_warn != 1)}", C["warn"]
         else:
-            text, col = "✓  Everything is set up", C["success"]
+            text, col = "Everything is set up", C["success"]
         self._summary.setText(text)
         self._summary.setStyleSheet(f"color:{col};")
         self._btn_fix_all.setEnabled(any(c.fixable for c in checks))
@@ -279,7 +280,7 @@ class AudioTab(QWidget):
         self._loaded: dict | None = None      # values as last loaded/applied
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(12, 12, 12, 12)
+        outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(10)
 
         # ── clock ─────────────────────────────────────────────────────────────
@@ -360,7 +361,7 @@ class AudioTab(QWidget):
         outer.addLayout(bar)
 
         # ── live analysis ─────────────────────────────────────────────────────
-        live = QGroupBox("Live signal check  (refreshes every few seconds while this tab is open)")
+        live = QGroupBox("Live signal check")
         live_lay = QVBoxLayout(live)
         self._findings = QTableWidget(0, 3)
         self._findings.setHorizontalHeaderLabels(["", "Where", "What's happening"])
@@ -455,7 +456,7 @@ class AudioTab(QWidget):
             f"Mix bus: {rate / 1000:g} kHz × 32-bit float × 2 ch = "
             f"<b>{af.bitrate_kbps(rate, 32):,.0f} kbps</b>   •   buffer {v['quantum']} samples = "
             f"<b>{lat:.1f} ms</b> latency"
-            + (f"   <span style='color:{C['danger']}'>• min ≤ buffer ≤ max is required</span>" if bad_q else ""))
+            + (f"   <span style='color:{C['danger_txt']}'> min ≤ buffer ≤ max is required</span>" if bad_q else ""))
         for row, (role, _) in enumerate(OUT_ROLES):
             d = self._devices.get(role)
             if not d or not d.present:
@@ -474,7 +475,7 @@ class AudioTab(QWidget):
             self._set_result(row, text + ("\n✗ " + ", ".join(problems) if problems else "\n✓ bit-perfect"),
                              C["danger"] if problems else C["success"])
         dirty = self._dirty()
-        self._pending.setText("● Unsaved changes — Apply to use them" if dirty else "")
+        self._pending.setText("Not applied yet" if dirty else "")
         self._pending.setStyleSheet(f"color:{C['warn']};")
         self._btn_apply.setEnabled(not bad_q)
 
@@ -573,7 +574,7 @@ class AudioTab(QWidget):
         for row, f in enumerate(findings):
             chip = QTableWidgetItem(SEV_ICON[f.severity])
             chip.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            chip.setForeground(Qt.GlobalColor.white)
+            chip.setForeground(_qcolor(SEV_FG[f.severity], 255))
             chip.setBackground(_qcolor(SEV_COLOR[f.severity], 255))
             t.setItem(row, 0, chip)
             where = QTableWidgetItem(f.where)

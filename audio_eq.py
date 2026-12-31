@@ -13,9 +13,10 @@ from pathlib import Path
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen
-from ui_theme import C
+from eq_spectrum import FALL_DB, FLOOR_DB, FREQS, POINTS, Spectrum
+from ui_theme import C, fader_qss
 from PyQt6.QtWidgets import (
-    QCheckBox, QDialog, QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel,
+    QApplication, QCheckBox, QDialog, QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel,
     QMessageBox, QPushButton, QSlider, QVBoxLayout, QWidget,
 )
 
@@ -112,20 +113,115 @@ class Curve(QWidget):
     Drag a handle: frequency (x) + gain (y). Wheel over a handle: Q.
     Right-click / double-click a handle: that band → 0 dB.
     Right-click empty space: every band → 0 dB (preamp, freqs and Qs kept).
+
+    Behind the curve: the live spectrum of the bus after the EQ (filled) and
+    the same audio with the EQ's effect removed (thin line), so the gap between
+    them is what the EQ is doing. Its dB scale is separate from the grid and
+    slowly follows the pre-EQ loudness, so EQ changes are never scaled away.
     """
     FMIN, FMAX, DB = 20, 20000, 15
+    SPEC_SPAN = 60                      # dB from bottom to top edge
+    SPEC_TOP_MIN, SPEC_TOP_MAX = -50, 0 # limits for the auto-scaled top edge
     HIT = 11          # px radius for grabbing a handle
 
     def __init__(self, editor=None):
         super().__init__()
-        self.setMinimumHeight(170)
+        self.setMinimumHeight(220)
         self.setMouseTracking(True)
         self.editor = editor
+        self.color = editor.color if editor else C["accent"]
         self.bands = []   # [(kind, f, q, g)]
         self.points = []  # [(band name, f, q, g)] — handles, shown even when bypassed
         self.pre = 0.0
         self._drag = None
         self._hover = None
+        self._cache_key = None
+        self._path = QPainterPath()        # EQ response, rebuilt when it changes
+        self._resp = [0.0] * POINTS        # EQ response in dB at FREQS
+        self._post = [FLOOR_DB] * POINTS
+        self._before = [FLOOR_DB] * POINTS
+        self._spec_top = -20.0
+        self.spectrum = None
+        if editor:
+            self.spectrum = Spectrum(editor.bus, self)
+            self.spectrum.frame.connect(self._on_spectrum)
+            QApplication.instance().aboutToQuit.connect(self.spectrum.stop)
+
+    # live spectrum ------------------------------------------------------
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self.spectrum:
+            self.spectrum.start()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        if self.spectrum:
+            self.spectrum.stop()
+            self._post = [FLOOR_DB] * POINTS
+            self._before = [FLOOR_DB] * POINTS
+
+    def _on_spectrum(self, levels):
+        self._update_response()
+        # no signal: keep "before" on the floor too instead of an inverted curve
+        before = [v - g if v > FLOOR_DB else v for v, g in zip(levels, self._resp)]
+        post = [max(v, old - FALL_DB) for v, old in zip(levels, self._post)]
+        before = [max(v, old - FALL_DB) for v, old in zip(before, self._before)]
+        if post != self._post or before != self._before:
+            self._post, self._before = post, before
+            peak = max(before)
+            if peak > FLOOR_DB:
+                want = max(self.SPEC_TOP_MIN, min(self.SPEC_TOP_MAX, peak + 14))
+                # quick to make room for loud audio, slow to zoom in on quiet
+                self._spec_top += max(-0.1, min(0.8, want - self._spec_top))
+            self.update()
+
+    def _spec_path(self, levels):
+        path = QPainterPath()
+        for i, (f, v) in enumerate(zip(FREQS, levels)):
+            frac = min((v - self._spec_top) / self.SPEC_SPAN + 1, 1.0)
+            pt = QPointF(self.x(f), self.height() * (1 - frac))
+            path.moveTo(pt) if i == 0 else path.lineTo(pt)
+        return path
+
+    def _paint_spectrum(self, p):
+        if max(self._post) <= self._spec_top - self.SPEC_SPAN:
+            return
+        line = self._spec_path(self._post)
+        fill = QPainterPath(line)
+        fill.lineTo(QPointF(self.width(), self.height() + 100))
+        fill.lineTo(QPointF(0, self.height() + 100))
+        fill.closeSubpath()
+        col = QColor(C["m_green"])
+        col.setAlpha(55)
+        p.fillPath(fill, col)
+        col.setAlpha(150)
+        p.setPen(QPen(col, 1.2))
+        p.drawPath(line)
+        p.drawText(QPointF(44, 16), "after EQ")
+        before = QColor(C["text"])
+        before.setAlpha(110)
+        p.setPen(QPen(before, 1))
+        p.drawPath(self._spec_path(self._before))
+        p.drawText(QPointF(56 + p.fontMetrics().horizontalAdvance("after EQ"), 16), "before EQ")
+
+    def _update_response(self):
+        """Recompute the EQ response only when a setting or the size changed."""
+        key = (self.pre, tuple(self.bands), self.width(), self.height())
+        if key == self._cache_key:
+            return
+        self._cache_key = key
+        coeffs = [biquad(k, f, q, g) for k, f, q, g in self.bands]
+
+        def resp(f):
+            return self.pre + sum(mag_db(c, f) for c in coeffs)
+
+        self._resp = [resp(f) for f in FREQS]
+        self._path = QPainterPath()
+        n = max(self.width(), 2)
+        for i in range(n):
+            db = resp(self.FMIN * (self.FMAX / self.FMIN) ** (i / (n - 1)))
+            pt = QPointF(i, self.y(max(-self.DB, min(self.DB, db))))
+            self._path.moveTo(pt) if i == 0 else self._path.lineTo(pt)
 
     def x(self, f):
         return self.width() * math.log10(f / self.FMIN) / math.log10(self.FMAX / self.FMIN)
@@ -203,8 +299,8 @@ class Curve(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         pal = self.palette()
-        p.fillRect(self.rect(), pal.base())
-        grid, label = QPen(pal.mid().color(), 1), QPen(QColor(C["dim"]), 1)
+        p.fillRect(self.rect(), QColor(C["well"]))
+        grid, label = QPen(QColor(C["panel"]), 1), QPen(QColor(C["dim"]), 1)
         for f in (50, 100, 200, 500, 1000, 2000, 5000, 10000):
             p.setPen(grid)
             p.drawLine(QPointF(self.x(f), 0), QPointF(self.x(f), self.height()))
@@ -212,37 +308,31 @@ class Curve(QWidget):
             p.drawText(QPointF(self.x(f) + 3, self.height() - 4),
                        f"{f // 1000}k" if f >= 1000 else str(f))
         for db in (-12, -6, 0, 6, 12):
-            p.setPen(QPen(pal.text().color() if db == 0 else pal.mid().color(), 1))
+            p.setPen(QPen(QColor(C["faint"] if db == 0 else C["panel"]), 1))
             p.drawLine(QPointF(0, self.y(db)), QPointF(self.width(), self.y(db)))
             p.setPen(pal.text().color() if db == 0 else label)
             p.drawText(QPointF(3, self.y(db) - 3), f"{db:+d}")
-        coeffs = [biquad(k, f, q, g) for k, f, q, g in self.bands]
-        path = QPainterPath()
-        n = max(self.width(), 2)
-        for i in range(n):
-            f = self.FMIN * (self.FMAX / self.FMIN) ** (i / (n - 1))
-            db = self.pre + sum(mag_db(c, f) for c in coeffs)
-            pt = QPointF(i, self.y(max(-self.DB, min(self.DB, db))))
-            path.moveTo(pt) if i == 0 else path.lineTo(pt)
-        accent = QColor(pal.highlight().color())
+        self._paint_spectrum(p)
+        self._update_response()
+        accent = QColor(self.color)
         p.setPen(QPen(accent, 2.5))
-        p.drawPath(path)
+        p.drawPath(self._path)
 
         # band handles
         active = self._drag or self._hover
         for i, (name, f, q, g) in enumerate(self.points, 1):
             c = QPointF(self.x(f), self.y(g + self.pre))
             r = 9 if name == active else 7
-            p.setPen(QPen(pal.text().color() if name == active else accent.lighter(150), 1.5))
-            p.setBrush(accent if g != 0 else pal.base())
+            p.setPen(QPen(pal.text().color() if name == active else accent, 1.5))
+            p.setBrush(accent if g != 0 else QColor(C["well"]))
             p.drawEllipse(c, r, r)
-            p.setPen(pal.highlightedText().color() if g != 0 else pal.text().color())
+            p.setPen(QColor(C["ink"]) if g != 0 else pal.text().color())
             p.drawText(QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r),
                        Qt.AlignmentFlag.AlignCenter, str(i))
         p.setBrush(Qt.BrushStyle.NoBrush)
 
         # readout for the handle under the mouse / being dragged
-        hint = "drag point • wheel = Q • right-click point = reset • right-click empty = clear all"
+        hint = "Drag a point. Scroll on it for Q, right-click to reset it."
         for name, f, q, g in self.points:
             if name == active:
                 fs = f"{f / 1000:.2f} kHz" if f >= 1000 else f"{f:.0f} Hz"
@@ -269,8 +359,9 @@ class ResetSlider(QSlider):
 class EqEditor(QWidget):
     """Curve + one slider column per band for a single filter-chain node."""
 
-    def __init__(self, bus: str):
+    def __init__(self, bus: str, color: str = C["accent"]):
         super().__init__()
+        self.color = color        # the bus's signal colour
         self.bus = bus
         self.node_name = eq_sink(bus)
         self.node_id = None
@@ -293,8 +384,8 @@ class EqEditor(QWidget):
                              Qt.Orientation.Vertical, minimum=int(-GAIN_RANGE * 10),
                              maximum=int(GAIN_RANGE * 10), minimumHeight=180)
             sl.setToolTip("Double-click to reset")
-            sl.setTickPosition(QSlider.TickPosition.TicksBothSides)
-            sl.setTickInterval(30)
+            sl.setMinimumWidth(34)
+            sl.setStyleSheet(fader_qss(C["handle"] if name == "pre" else color))
             fr = QDoubleSpinBox(decimals=0, minimum=20, maximum=20000, suffix=" Hz",
                                 singleStep=10, keyboardTracking=False)
             q = QDoubleSpinBox(decimals=2, minimum=0.1, maximum=10, singleStep=0.1,
@@ -321,7 +412,7 @@ class EqEditor(QWidget):
         bar.addWidget(reset)
 
         lay = QVBoxLayout(self)
-        lay.addWidget(self.curve)
+        lay.addWidget(self.curve, 1)
         lay.addLayout(grid)
         lay.addLayout(bar)
 
@@ -351,7 +442,7 @@ class EqEditor(QWidget):
     def load(self, dump):
         self.node_id, live = find_node(dump, self.node_name)
         if self.node_id is None:
-            self.status.setText(f"⚠ {self.node_name} not found — is 20-virt-eq.conf loaded?")
+            self.status.setText(f"{self.node_name} not found — is 20-virt-eq.conf loaded?")
             self.set_values(DEFAULTS)
             self.setEnabled(False)
             return
@@ -420,8 +511,8 @@ class EqDialog(QDialog):
     def __init__(self, editor: EqEditor, all_editors, title: str, parent=None):
         super().__init__(parent)
         self.setWindowTitle(f"EQ — {title}")
-        self.resize(900, 520)
-        save = QPushButton("💾  Save EQ (persist)")
+        self.resize(900, 620)
+        save = QPushButton("Save EQ")
         save.setProperty("variant", "primary")
         save.setDefault(True)
         save.clicked.connect(lambda: save_conf_interactive(self, all_editors))

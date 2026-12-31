@@ -11,8 +11,10 @@ import time
 from array import array
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal, QObject, QProcess, QRectF
-from PyQt6.QtGui import QFont, QColor, QPainter
+from PyQt6.QtCore import (
+    Qt, QTimer, QThread, pyqtSignal, QEvent, QObject, QPoint, QPointF, QProcess, QRectF, QSize,
+)
+from PyQt6.QtGui import QFont, QColor, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QComboBox, QSpinBox, QLineEdit,
@@ -20,12 +22,12 @@ from PyQt6.QtWidgets import (
     QRadioButton, QButtonGroup, QGroupBox, QFormLayout,
     QFrame, QSizePolicy, QMessageBox, QAbstractItemView,
     QDialog, QDialogButtonBox, QTextEdit, QCheckBox, QListWidget,
-    QScrollArea, QSlider,
+    QListWidgetItem, QScrollArea, QSlider, QStackedWidget,
 )
 
 from audio_eq import CHAINS, EqDialog, EqEditor, eq_sink, pw_dump, save_conf
 from mic_router import APPS_NODE, MIC_NODE, app_key, load_selection, set_app_selected
-from ui_theme import C, apply_theme
+from ui_theme import C, apply_theme, fader_qss
 from setup_ui import AudioTab, SetupTab
 
 # ── paths ─────────────────────────────────────────────────────────────────────
@@ -466,17 +468,13 @@ class MonitorWorker(QThread):
 
 # ── UI helpers ────────────────────────────────────────────────────────────────
 
-def _sep() -> QFrame:
-    f = QFrame()
-    f.setFrameShape(QFrame.Shape.HLine)
-    f.setFrameShadow(QFrame.Shadow.Sunken)
-    return f
-
-
 def _combo(items: list[str], current: str = "", editable: bool = True) -> QComboBox:
     c = QComboBox()
     c.setEditable(editable)
     c.addItems(items)
+    # long device paths must not dictate the window's minimum width
+    c.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    c.setMinimumContentsLength(20)
     c.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
     if current:
         c.setCurrentText(current)
@@ -500,51 +498,41 @@ class StatusBar(QWidget):
 
     def __init__(self):
         super().__init__()
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
 
-        self._dot   = QLabel("●")
-        self._dot.setFont(QFont("monospace", 16))
-        self._dot.setFixedWidth(24)
-        self._state = QLabel("Stopped")
-        self._state.setMinimumWidth(70)
-
-        self._btn_start   = QPushButton("▶  Start")
-        self._btn_stop    = QPushButton("■  Stop")
-        self._btn_restart = QPushButton("↺  Restart")
-        self._btn_start.setProperty("variant", "success")
-        self._btn_stop.setProperty("variant", "danger")
-
+        self._state = QLabel()
+        self._btn_start   = QPushButton("Start")
+        self._btn_stop    = QPushButton("Stop")
+        self._btn_restart = QPushButton("Restart")
         for btn, sig in [
             (self._btn_start,   self.start_clicked),
             (self._btn_stop,    self.stop_clicked),
             (self._btn_restart, self.restart_clicked),
         ]:
-            btn.setFixedHeight(28)
             btn.clicked.connect(sig)
 
-        layout.addWidget(self._dot)
         layout.addWidget(self._state)
-        layout.addStretch()
-        layout.addWidget(self._btn_start)
-        layout.addWidget(self._btn_stop)
-        layout.addWidget(self._btn_restart)
-
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        for btn in (self._btn_start, self._btn_restart, self._btn_stop):
+            row.addWidget(btn, 1)
+        layout.addLayout(row)
         self.set_stopped()
 
+    def _set(self, running: bool):
+        color, word = (C["success"], "running") if running else (C["danger_txt"], "stopped")
+        self._state.setText(f"<span style='color:{color}'>●</span>&nbsp; Daemon {word}")
+        self._btn_start.setVisible(not running)
+        self._btn_stop.setVisible(running)
+        self._btn_restart.setVisible(running)
+
     def set_running(self):
-        self._dot.setStyleSheet(f"color:{C['success']};")
-        self._state.setText("Running")
-        self._btn_start.setEnabled(False)
-        self._btn_stop.setEnabled(True)
-        self._btn_restart.setEnabled(True)
+        self._set(True)
 
     def set_stopped(self):
-        self._dot.setStyleSheet(f"color:{C['danger']};")
-        self._state.setText("Stopped")
-        self._btn_start.setEnabled(True)
-        self._btn_stop.setEnabled(False)
-        self._btn_restart.setEnabled(False)
+        self._set(False)
 
 
 # ── Tab 1: Input ──────────────────────────────────────────────────────────────
@@ -556,7 +544,7 @@ class InputTab(QWidget):
         outer.setSpacing(10)
 
         # Mode
-        mode_grp = QGroupBox("Input Mode")
+        mode_grp = QGroupBox("Listen to")
         mode_row = QHBoxLayout(mode_grp)
         self._rb_midi = QRadioButton("MIDI")
         self._rb_kb   = QRadioButton("Keyboard (evtest)")
@@ -572,7 +560,7 @@ class InputTab(QWidget):
         outer.addWidget(mode_grp)
 
         # MIDI device
-        midi_grp = QGroupBox("MIDI Port")
+        midi_grp = QGroupBox("MIDI port")
         midi_form = QFormLayout(midi_grp)
         midi_row = QHBoxLayout()
         self._midi_combo = _combo([], cfg.get("midi_port", ""))
@@ -582,7 +570,7 @@ class InputTab(QWidget):
         outer.addWidget(midi_grp)
 
         # Keyboard devices (multi-device list)
-        kb_grp = QGroupBox("Keyboard Devices")
+        kb_grp = QGroupBox("Keyboard devices")
         kb_vlay = QVBoxLayout(kb_grp)
 
         # List of active devices
@@ -628,7 +616,7 @@ class InputTab(QWidget):
         outer.addWidget(kb_grp)
 
         # Startup delay
-        delay_grp = QGroupBox("Startup Delay")
+        delay_grp = QGroupBox("Startup delay")
         delay_form = QFormLayout(delay_grp)
         self._delay = QSpinBox()
         self._delay.setRange(0, 30)
@@ -722,15 +710,13 @@ class AudioNodesTab(QWidget):
 
         # Header row with "Show All Nodes" button
         hdr = QHBoxLayout()
-        hdr.addWidget(QLabel("<b>PipeWire Node Assignments</b>"))
         hdr.addStretch()
-        btn_info = QPushButton("🔍  Show All Nodes…")
+        btn_info = QPushButton("Show all nodes…")
         btn_info.setToolTip("List every available PipeWire sink and source with descriptions")
         btn_info.clicked.connect(self._show_info)
         hdr.addWidget(btn_info)
-        outer.addLayout(hdr)
 
-        nodes_grp = QGroupBox()
+        nodes_grp = QGroupBox("Devices")
         form = QFormLayout(nodes_grp)
         self._combos: dict[str, QComboBox] = {}
         self._swap_cbs: dict[str, QCheckBox] = {}
@@ -761,8 +747,9 @@ class AudioNodesTab(QWidget):
             self._combos[role] = combo
 
         outer.addWidget(nodes_grp)
+        outer.addLayout(hdr)
 
-        aux_grp = QGroupBox("Default AUX Target on Start")
+        aux_grp = QGroupBox("AUX plays to, on start")
         aux_row = QHBoxLayout(aux_grp)
         self._rb_hp  = QRadioButton("Headphones")
         self._rb_spk = QRadioButton("Speakers")
@@ -1185,7 +1172,7 @@ class MidiKeyTable(QWidget):
         combo.setCurrentIndex(idx if idx >= 0 else 0)
         self._tbl.setCellWidget(row, 1, combo)
 
-        btn = QPushButton("⚡ Learn")
+        btn = QPushButton("Learn")
         btn.setToolTip("Press a key on your MIDI device to fill the note number")
         btn.clicked.connect(lambda _, r=row: self._learn(r))
         self._tbl.setCellWidget(row, 2, btn)
@@ -1265,7 +1252,7 @@ class MappingTab(QWidget):
         learn_row = QHBoxLayout()
         self._learn_label = QLabel("Select a row, then click Learn to capture from device.")
         self._learn_label.setProperty("class", "hint")
-        btn_learn = QPushButton("⚡  Learn MIDI")
+        btn_learn = QPushButton("Learn note")
         btn_learn.setToolTip("Press a key on your device to fill the selected note number")
         btn_learn.clicked.connect(self._do_learn)
         learn_row.addWidget(self._learn_label)
@@ -1315,7 +1302,7 @@ class MappingTab(QWidget):
         cc_learn_row = QHBoxLayout()
         self._cc_learn_label = QLabel("Select a CC row, then click Learn to capture CC number.")
         self._cc_learn_label.setProperty("class", "hint")
-        btn_cc_learn = QPushButton("⚡  Learn CC")
+        btn_cc_learn = QPushButton("Learn CC")
         btn_cc_learn.clicked.connect(self._do_cc_learn)
         cc_learn_row.addWidget(self._cc_learn_label)
         cc_learn_row.addStretch()
@@ -1437,7 +1424,7 @@ class KeyboardMappingTab(QWidget):
         key_map = cfg.get("key_map", {})
 
         # ── Key → Action bindings ─────────────────────────────────────────────
-        bind_grp = QGroupBox("Key Bindings  (evdev names, e.g. KEY_F21)")
+        bind_grp = QGroupBox("Key bindings")
         bind_vbox = QVBoxLayout(bind_grp)
 
         self._kb_tbl = QTableWidget(len(KB_ACTIONS), 2)
@@ -1461,7 +1448,7 @@ class KeyboardMappingTab(QWidget):
         outer.addWidget(bind_grp)
 
         # ── Keyboard Volume Controls ──────────────────────────────────────────
-        kv_grp = QGroupBox("Keyboard Volume Controls")
+        kv_grp = QGroupBox("Volume keys")
         kv_vbox = QVBoxLayout(kv_grp)
         self._kv_table = KeyVolTable(sinks_desc, cfg.get("key_vol", []))
         kv_vbox.addWidget(self._kv_table)
@@ -1485,7 +1472,7 @@ class SettingsTab(QWidget):
         outer.setSpacing(10)
         sm = cfg.get("smoothing", {})
 
-        smooth_grp = QGroupBox("Volume Smoothing")
+        smooth_grp = QGroupBox("Volume smoothing")
         smooth_form = QFormLayout(smooth_grp)
 
         self._deadzone = QSpinBox()
@@ -1510,7 +1497,7 @@ class SettingsTab(QWidget):
 
         outer.addWidget(smooth_grp)
 
-        osd_grp = QGroupBox("OSD Notifications (dunstify)")
+        osd_grp = QGroupBox("On-screen messages")
         osd_form = QFormLayout(osd_grp)
         self._osd_ms = QSpinBox()
         self._osd_ms.setRange(100, 10000)
@@ -1519,7 +1506,7 @@ class SettingsTab(QWidget):
         osd_form.addRow("Display Duration:", self._osd_ms)
         outer.addWidget(osd_grp)
 
-        state_grp = QGroupBox("State")
+        state_grp = QGroupBox("State file")
         state_form = QFormLayout(state_grp)
         self._state_file = QLineEdit(cfg.get("state_file", "~/.cache/aux-target"))
         self._state_file.setToolTip("Persists last AUX target across daemon restarts")
@@ -1558,7 +1545,7 @@ def set_aux_target(cfg: dict, target: str) -> None:
 
 # ── Tab: Live Controls ────────────────────────────────────────────────────────
 
-_STATE_BTN = ("QPushButton {{ background:{bg}; color:{fg}; border:2px solid {bd}; border-radius:6px; }}"
+_STATE_BTN = ("QPushButton {{ background:{bg}; color:{fg}; border:1px solid {bd}; border-radius:5px; }}"
               "QPushButton:hover {{ background:{hov}; }}")
 
 class LiveControlTab(QWidget):
@@ -1576,13 +1563,13 @@ class LiveControlTab(QWidget):
 
         outer = QVBoxLayout(self)
         outer.setSpacing(14)
-        outer.setContentsMargins(14, 14, 14, 14)
+        outer.setContentsMargins(0, 0, 0, 0)
 
         # ── Mute toggles ──────────────────────────────────────────────────────
-        mute_grp = QGroupBox("Mute Controls")
+        mute_grp = QGroupBox("Mute")
         mute_row = QHBoxLayout(mute_grp)
         mute_row.setSpacing(12)
-        mute_row.setContentsMargins(12, 12, 12, 12)
+        mute_row.setContentsMargins(0, 12, 0, 12)
 
         self._mute_btns: dict[str, tuple[QPushButton, str, str, str]] = {}
         for key, label, kind, role in self._MUTE_ACTIONS:
@@ -1611,9 +1598,9 @@ class LiveControlTab(QWidget):
         outer.addWidget(mute_grp)
 
         # ── AUX switch ────────────────────────────────────────────────────────
-        aux_grp = QGroupBox("AUX Output Target")
+        aux_grp = QGroupBox("AUX plays to")
         aux_row = QHBoxLayout(aux_grp)
-        aux_row.setContentsMargins(12, 12, 12, 12)
+        aux_row.setContentsMargins(0, 12, 0, 12)
         aux_row.setSpacing(10)
 
         aux_row.addWidget(QLabel("Current:"))
@@ -1623,8 +1610,8 @@ class LiveControlTab(QWidget):
         aux_row.addWidget(self._aux_lbl)
         aux_row.addStretch()
 
-        self._btn_aux_hp  = QPushButton("→ Headphones")
-        self._btn_aux_spk = QPushButton("→ Speakers")
+        self._btn_aux_hp  = QPushButton("Headphones")
+        self._btn_aux_spk = QPushButton("Speakers")
         for b in (self._btn_aux_hp, self._btn_aux_spk):
             b.setCheckable(True)
             b.setMinimumWidth(130)
@@ -1659,10 +1646,10 @@ class LiveControlTab(QWidget):
             muted = self._get_mute(kind, node)
             btn.setChecked(muted)
             if muted:
-                btn.setText("✗  MUTED")
+                btn.setText("Muted")
                 btn.setStyleSheet(_STATE_BTN.format(bg=C["danger_bg"], fg=C["danger_fg"], bd=C["danger"], hov=C["danger_hov"]))
             else:
-                btn.setText("✓  ACTIVE")
+                btn.setText("Live")
                 btn.setStyleSheet(_STATE_BTN.format(bg=C["success_bg"], fg=C["success_fg"], bd=C["success"], hov=C["success_hov"]))
 
         # AUX state
@@ -1808,14 +1795,16 @@ METER_SCALE = (0, -6, -12, -24, -40)
 STRIP_W   = 116
 ROW_H     = 26          # button rows, value label, mute
 ROWS      = 2           # reserved button rows per strip (empty ones stay blank)
+BAND_H    = 66          # patch-cable band above the strips
 
-_C = {**C, "strip": C["surface"]}
+_C = C
 
 _BTN = (
     "QPushButton {{ background:{raised}; color:{text}; border:1px solid {edge};"
-    " border-radius:4px; font-size:8pt; font-weight:600; padding:0 4px; }}"
+    " border-radius:4px; font-size:8.5pt; font-weight:600; padding:0 3px; }}"
+    "QPushButton:focus {{ border-color:{accent}; }}"
     "QPushButton:hover {{ background:{hover}; }}"
-    "QPushButton:checked {{ background:{on}; color:white; border-color:{on}; }}"
+    "QPushButton:checked {{ background:{on}; color:{ink}; border-color:{on}; }}"
     "QPushButton:disabled {{ color:{dim}; background:{surface}; }}"
 )
 
@@ -1825,7 +1814,7 @@ def _btn_style(on: str) -> str:
 
 
 _MUTE_STYLE = _btn_style(C["danger"])
-_CHIP_STYLE = ("QLabel {{ border-radius:4px; font-size:8pt; font-weight:600;"
+_CHIP_STYLE = ("QLabel {{ border-radius:4px; font-size:8.5pt; font-weight:600;"
                " color:{fg}; background:{bg}; border:1px solid {bd}; }}")
 
 
@@ -1914,16 +1903,15 @@ class MixerStrip(QFrame):
     volume_changed = pyqtSignal(int)
     mute_clicked = pyqtSignal()
 
-    def __init__(self, title: str, subtitle: str, kind: str):
+    def __init__(self, title: str, subtitle: str, color: str | None = None):
         super().__init__()
         self.setObjectName("strip")
         self.setFixedWidth(STRIP_W)
-        accent = _C[kind]
-        self.accent = accent
+        self.accent = color or C["handle"]
         self.setStyleSheet(
-            f"QFrame#strip {{ background:{_C['strip']}; border:1px solid {_C['edge']};"
-            f" border-top:3px solid {accent}; border-radius:6px; }}")
+            f"QFrame#strip {{ background:{C['surface']}; border:none; border-radius:5px; }}")
         self._last_user = 0.0
+        self.jacks = (-1, 1)          # patch jacks shown: -1 = in, 1 = out
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(6, 6, 6, 6)
@@ -1954,13 +1942,8 @@ class MixerStrip(QFrame):
         self.fader.setPageStep(5)
         self.fader.setMinimumHeight(190)
         self.fader.setToolTip("Volume (100% = unity) • double-click: 100%")
-        self.fader.setStyleSheet(
-            f"QSlider::groove:vertical {{ background:{C['well']}; width:6px; border-radius:3px; }}"
-            f"QSlider::add-page:vertical {{ background:{accent}; width:6px; border-radius:3px; }}"
-            f"QSlider::sub-page:vertical {{ background:{C['well']}; width:6px; border-radius:3px; }}"
-            f"QSlider::handle:vertical {{ background:{C['handle']}; border:1px solid {C['handle_edge']};"
-            " height:14px; width:26px; margin:0 -10px; border-radius:3px; }"
-            "QSlider::handle:vertical:hover { background:white; }")
+        self.fader.setFixedWidth(34)
+        self.fader.setStyleSheet(fader_qss(self.accent))
         self.fader.valueChanged.connect(self._on_fader)
         self.fader.mouseDoubleClickEvent = lambda e: self.fader.setValue(100)
         mid.addStretch()
@@ -1977,7 +1960,7 @@ class MixerStrip(QFrame):
         self.vol_lbl.setFont(f)
         lay.addWidget(self.vol_lbl)
 
-        self.mute_btn = QPushButton("MUTE")
+        self.mute_btn = QPushButton("Mute")
         self.mute_btn.setCheckable(True)
         self.mute_btn.setFixedHeight(ROW_H)
         self.mute_btn.setStyleSheet(_MUTE_STYLE)
@@ -1987,6 +1970,13 @@ class MixerStrip(QFrame):
         # fader drags are debounced into one pactl call per ~50 ms
         self._send_timer = QTimer(self, singleShot=True, interval=50,
                                   timeout=lambda: self.volume_changed.emit(self.fader.value()))
+
+    def set_path(self, color: str | None):
+        """Colour the fader cap after the signal path this strip is on."""
+        color = color or C["handle"]
+        if color != self.accent:
+            self.accent = color
+            self.fader.setStyleSheet(fader_qss(color))
 
     def add_button(self, row: int, text: str, checkable: bool = False,
                    tooltip: str = "", on_color: str | None = None) -> QPushButton:
@@ -2023,18 +2013,92 @@ class MixerStrip(QFrame):
             self.fader.blockSignals(False)
             self.vol_lbl.setText(f"{vol}%")
         self.mute_btn.setChecked(muted)
-        self.mute_btn.setText("MUTED" if muted else "MUTE")
+        self.mute_btn.setText("Muted" if muted else "Mute")
 
 
 def set_chip(lbl: QLabel, on: bool, color: str):
     """Non-clickable status chip (e.g. which buses feed an output)."""
     lbl.setStyleSheet(_CHIP_STYLE.format(
-        fg="white" if on else _C["dim"], bg=color if on else "transparent",
+        fg=C["ink"] if on else _C["dim"], bg=color if on else "transparent",
         bd=color if on else _C["edge"]))
 
 
 # fixed nodes the daemon creates (not user-configurable roles)
 _MIC_NODES = {"mic_apps": APPS_NODE, "mic_out": MIC_NODE}
+
+
+class MixerBody(QWidget):
+    """Mixer background. Draws a patch cable for every live route in the band
+    above the strips: out of the source's right jack, into the target's left."""
+
+    def __init__(self):
+        super().__init__()
+        self.cables: list[tuple[MixerStrip, MixerStrip, str]] = []
+        self.band = True
+
+    def set_cables(self, cables):
+        if cables != self.cables:
+            self.cables = cables
+        self.update()
+
+    def event(self, e):
+        if e.type() == QEvent.Type.LayoutRequest:      # strips came, went or moved
+            self.update()
+        return super().event(e)
+
+    def _jack(self, strip: MixerStrip, slot: int) -> QPointF:
+        """slot 1 = out jack; -1, -2… = in jacks, leftwards."""
+        top = strip.mapTo(self, QPoint(strip.width() // 2, 0))
+        x = 13 if slot > 0 else -13 + (slot + 1) * 16
+        return QPointF(top.x() + x, top.y() - 11)
+
+    def _ends(self):
+        """[(start, end, source, target, slot, colour)], longest cable first.
+
+        Each colour gets its own jack on the target. The longest takes the
+        right-most one, so cables nest instead of covering each other."""
+        def dist(c):
+            return abs(c[1].x() - c[0].x())
+        cables = sorted(((self._jack(a, 1), self._jack(b, -1), a, b, col)
+                         for a, b, col in self.cables), key=dist, reverse=True)
+        slots: dict[MixerStrip, list[str]] = {}
+        out = []
+        for p0, _, a, b, col in cables:
+            used = slots.setdefault(b, [])
+            if col not in used:
+                used.append(col)
+            slot = -1 - used.index(col)
+            out.append((p0, self._jack(b, slot), a, b, slot, col))
+        return out
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), QColor(C["panel"]))
+        if not self.band:
+            return
+        plugs = {}
+        for p0, p1, a, b, slot, col in self._ends():
+            color = QColor(col)
+            if a.mute_btn.isChecked():                 # nothing is flowing
+                color.setAlpha(80)
+            plugs[(a, 1)] = plugs[(b, slot)] = color
+            dx = p1.x() - p0.x()
+            lift = min(BAND_H + 4, 26 + abs(dx) * 0.10)
+            path = QPainterPath(p0)
+            path.cubicTo(QPointF(p0.x() + dx * 0.12, p0.y() - lift),
+                         QPointF(p1.x() - dx * 0.12, p1.y() - lift), p1)
+            for pen_col, width in ((QColor(C["panel"]), 6), (color, 3.5)):
+                p.setPen(QPen(pen_col, width, cap=Qt.PenCapStyle.RoundCap))
+                p.drawPath(path)
+        for strip in self.findChildren(MixerStrip):
+            if strip.isHidden():
+                continue
+            slots = set(strip.jacks) | {slot for s, slot in plugs if s is strip}
+            for slot in slots:
+                p.setPen(QPen(QColor(C["edge_hi"]), 1.5))
+                p.setBrush(plugs.get((strip, slot), QColor(C["well"])))
+                p.drawEllipse(self._jack(strip, slot), 5.5, 5.5)
 
 
 class MixerTab(QWidget):
@@ -2054,48 +2118,48 @@ class MixerTab(QWidget):
         self._feeds: dict[str, dict[str, QLabel]] = {}
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(8, 8, 8, 6)
+        outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(6)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
-        body = QWidget()
-        body.setObjectName("mixerBody")
-        body.setStyleSheet(f"QWidget#mixerBody {{ background:{_C['panel']}; border-radius:6px; }}")
+        body = self._body = MixerBody()
+        self._bands: list[QWidget] = []
         row = QHBoxLayout(body)
-        row.setContentsMargins(8, 8, 8, 8)
-        row.setSpacing(10)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(22)
         scroll.setWidget(body)
         outer.addWidget(scroll)
 
-        def section(title: str, color: str) -> QHBoxLayout:
+        def section(title: str) -> QHBoxLayout:
             col = QVBoxLayout()
-            col.setSpacing(6)
+            col.setSpacing(0)
             head = QLabel(title)
-            head.setFixedHeight(22)
-            head.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-            head.setStyleSheet(
-                f"color:{color}; font-weight:bold; font-size:8.5pt; letter-spacing:1px;"
-                f" border-bottom:2px solid {color}; padding-left:2px;")
+            head.setProperty("class", "title")
             col.addWidget(head)
+            band = QWidget()                  # MixerBody draws the cables here
+            band.setFixedHeight(BAND_H)
+            band.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            self._bands.append(band)
+            col.addWidget(band)
             strips = QHBoxLayout()
             strips.setSpacing(6)
             col.addLayout(strips, 1)
             row.addLayout(col)
             return strips
 
-        self._apps_lay = section("APPS", _C["app"])
-        self._no_apps = QLabel("No apps\nplaying")
+        self._apps_lay = section("Apps")
+        self._no_apps = QLabel("Play something\nand it shows\nup here")
         self._no_apps.setFixedWidth(STRIP_W)
         self._no_apps.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._no_apps.setStyleSheet(
-            f"color:{_C['dim']}; border:1px dashed {_C['edge']}; border-radius:6px;")
+            f"color:{_C['dim']}; border:1px dashed {_C['edge_hi']}; border-radius:5px;")
         self._apps_lay.addWidget(self._no_apps)
         self._apps_lay.addStretch()
-        buses_lay = section("BUSES · EQ", _C["bus"])
-        outs_lay = section("OUTPUTS", _C["out"])
-        ins_lay = section("MIC", _C["in"])
+        buses_lay = section("Buses")
+        outs_lay = section("Outputs")
+        ins_lay = section("Microphone")
         row.addStretch()
 
         # EQ editors live as long as the tab so bypass/edits survive closing
@@ -2106,25 +2170,28 @@ class MixerTab(QWidget):
 
         self._fixed: dict[str, tuple[MixerStrip, MeterSource | None, str]] = {}
         for role, label in (("main", "MAIN"), ("aux", "AUX")):
-            strip = MixerStrip(label, self._node(role), "bus")
+            strip = MixerStrip(label, self._node(role), C[role])
             self._add_bus_controls(role, strip)
             buses_lay.addWidget(strip)
             self._fixed[role] = (strip, None, "sink")
         for role, label in (("headphones", "Headphones"), ("speakers", "Speakers")):
-            strip = MixerStrip(label, "", "out")
+            strip = MixerStrip(label, "")
+            strip.jacks = (-1,)
             self._feeds[role] = {"main": strip.add_chip(0, "MAIN"),
                                  "aux": strip.add_chip(0, "AUX")}
             outs_lay.addWidget(strip)
             self._fixed[role] = (strip, None, "sink")
-        strip = MixerStrip("Mic", "", "in")
+        strip = MixerStrip("Mic", "", C["mic"])
+        strip.jacks = (1,)
         ins_lay.addWidget(strip)
         self._fixed["mic"] = (strip, None, "source")
-        strip = MixerStrip("Apps → Mic", "", "in")
+        strip = MixerStrip("Apps to mic", "", C["mic"])
         ins_lay.addWidget(strip)
         self._fixed["mic_apps"] = (strip, None, "sink")
-        strip = MixerStrip("Virtual Mic", "", "in")
+        strip = MixerStrip("Virtual mic", "", C["mic"])
+        strip.jacks = (-1,)
         self._default_mic_btn = strip.add_button(
-            0, "DEFAULT", checkable=True,
+            0, "Default mic", checkable=True,
             tooltip="Make this the system's default microphone, so programs set to\n"
                     "'Default' record it. Off = back to your real mic.")
         self._default_mic_btn.clicked.connect(self._set_default_mic)
@@ -2135,10 +2202,6 @@ class MixerTab(QWidget):
             strip.volume_changed.connect(lambda v, r=role, k=kind: self._set_volume(k, r, v))
             strip.mute_clicked.connect(lambda r=role, k=kind: self._toggle_mute(k, r))
 
-        hint = QLabel("Apps → pick MAIN / AUX bus, MIC sends a copy to the Virtual Mic   •   Buses → EQ, then to hardware   •   "
-                      "Output chips show which bus feeds it   •   Meters run only while this tab is open")
-        hint.setStyleSheet(f"color:{_C['dim']}; font-size:8pt;")
-        outer.addWidget(hint)
         self._rebuild_meters()
 
     # ── setup ─────────────────────────────────────────────────────────────────
@@ -2153,22 +2216,22 @@ class MixerTab(QWidget):
         # row 0: where the bus goes (same row as the apps' MAIN/AUX picker)
         if role == "aux":
             hp = strip.add_button(0, "HP", checkable=True, tooltip="AUX → Headphones",
-                                  on_color=_C["out"])
+                                  on_color=C["aux"])
             spk = strip.add_button(0, "SPK", checkable=True, tooltip="AUX → Speakers",
-                                   on_color=_C["out"])
+                                   on_color=C["aux"])
             hp.clicked.connect(lambda: self._set_aux("headphones"))
             spk.clicked.connect(lambda: self._set_aux("speakers"))
             self._aux_btns = (hp, spk)
         else:
-            fixed = strip.add_button(0, "→ HP", tooltip="MAIN always plays to Headphones")
+            fixed = strip.add_button(0, "HP", tooltip="MAIN always plays to Headphones")
             fixed.setEnabled(False)
 
         # row 1: EQ editor + bypass
         eq_btn = strip.add_button(1, "EQ", tooltip=f"Edit the EQ on {eq_sink(bus)}")
-        byp = strip.add_button(1, "BYP", checkable=True,
+        byp = strip.add_button(1, "Bypass", checkable=True,
                                tooltip="Bypass this bus's EQ", on_color=_C["warn"])
         if bus in CHAINS:
-            editor = EqEditor(bus)
+            editor = EqEditor(bus, C[role])
             self._eq_editors[role] = editor
             editor.bypass.toggled.connect(byp.setChecked)
             byp.toggled.connect(editor.bypass.setChecked)
@@ -2286,10 +2349,10 @@ class MixerTab(QWidget):
         hp.setChecked(aux == "headphones")
         spk.setChecked(aux == "speakers")
         # MAIN always feeds headphones (daemon links it at startup)
-        set_chip(self._feeds["headphones"]["main"], True, _C["bus"])
-        set_chip(self._feeds["headphones"]["aux"], aux == "headphones", _C["bus"])
-        set_chip(self._feeds["speakers"]["main"], False, _C["bus"])
-        set_chip(self._feeds["speakers"]["aux"], aux == "speakers", _C["bus"])
+        set_chip(self._feeds["headphones"]["main"], True, C["main"])
+        set_chip(self._feeds["headphones"]["aux"], aux == "headphones", C["aux"])
+        set_chip(self._feeds["speakers"]["main"], False, C["main"])
+        set_chip(self._feeds["speakers"]["aux"], aux == "speakers", C["aux"])
 
         self._default_mic_btn.setChecked(st["default_source"] == MIC_NODE)
         self._mic_apps = load_selection()
@@ -2297,6 +2360,26 @@ class MixerTab(QWidget):
             self._fixed["mic_apps"][0].set_subtitle(", ".join(self._mic_apps) or "no apps picked")
 
         self._update_apps(st["sink_inputs"])
+        self._update_cables(aux)
+
+    def _update_cables(self, aux: str):
+        fixed = {role: strip for role, (strip, *_) in self._fixed.items()}
+        routes = [("main", "headphones", C["main"]), ("aux", aux, C["aux"]),
+                  ("mic", "mic_out", C["mic"]), ("mic_apps", "mic_out", C["mic"])]
+        cables = [(fixed[a], fixed[b], col) for a, b, col in routes
+                  if b in fixed and fixed[a].isEnabled() and fixed[b].isEnabled()]
+        for strip, _, b_main, b_aux, b_mic in self._app_strips.values():
+            for btn, role in ((b_main, "main"), (b_aux, "aux"), (b_mic, "mic_apps")):
+                if btn.isChecked():
+                    cables.append((strip, fixed[role], C.get(role, C["mic"])))
+        self._body.set_cables(cables)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        # small embedded widget: give the height to the faders instead
+        self._body.band = self.height() >= 560
+        for band in self._bands:
+            band.setFixedHeight(BAND_H if self._body.band else 6)
 
     def _is_internal(self, props: dict) -> bool:
         name = props.get("node.name", "")
@@ -2322,11 +2405,12 @@ class MixerTab(QWidget):
             on_aux = sink in (aux, eq_sink(aux))
             b_main.setChecked(on_main)
             b_aux.setChecked(on_aux)
+            strip.set_path(C["main"] if on_main else C["aux"] if on_aux else None)
             media = props.get("media.name", "")
             if sink in (main, aux):                   # on the raw bus, skipping its EQ
-                strip.set_subtitle("⚠ skips EQ — reselect bus", warn=True)
+                strip.set_subtitle("Skips EQ, pick bus again", warn=True)
             elif not (on_main or on_aux):
-                strip.set_subtitle(f"→ {sink}", warn=True)
+                strip.set_subtitle(f"Plays to {sink}", warn=True)
             else:
                 strip.set_subtitle(media)
 
@@ -2339,14 +2423,15 @@ class MixerTab(QWidget):
 
     def _add_app_strip(self, idx: int, props: dict):
         name = props.get("application.name") or props.get("node.name") or f"#{idx}"
-        strip = MixerStrip(name, props.get("media.name", ""), "app")
+        strip = MixerStrip(name, props.get("media.name", ""))
+        strip.jacks = (1,)
         b_main = strip.add_button(0, "MAIN", checkable=True, tooltip="Route to MAIN bus (with EQ)",
-                                  on_color=_C["bus"])
+                                  on_color=C["main"])
         b_aux = strip.add_button(0, "AUX", checkable=True, tooltip="Route to AUX bus (with EQ)",
-                                 on_color=_C["bus"])
+                                 on_color=C["aux"])
         b_main.clicked.connect(lambda: self._move_app(idx, "main"))
         b_aux.clicked.connect(lambda: self._move_app(idx, "aux"))
-        b_mic = strip.add_button(1, "MIC", checkable=True, on_color=_C["in"],
+        b_mic = strip.add_button(1, "Send to mic", checkable=True, on_color=C["mic"],
                                  tooltip="Also send this app to the Virtual Mic (you still hear it).\n"
                                          "On a call app, callers would hear themselves.")
         b_mic.clicked.connect(lambda on: self._set_app_mic(app_key(props), on))
@@ -2419,8 +2504,8 @@ class MonitorTab(QWidget):
         outer = QVBoxLayout(self)
 
         toolbar = QHBoxLayout()
-        self._btn_start = QPushButton("▶  Start Monitor")
-        self._btn_stop  = QPushButton("■  Stop Monitor")
+        self._btn_start = QPushButton("Start monitor")
+        self._btn_stop  = QPushButton("Stop monitor")
         self._btn_clear = QPushButton("Clear")
         self._btn_stop.setEnabled(False)
         self._btn_start.clicked.connect(self._start)
@@ -2500,21 +2585,10 @@ class MainWindow(QMainWindow):
 
         central = QWidget()
         self.setCentralWidget(central)
-        root = QVBoxLayout(central)
-        root.setSpacing(6)
-        root.setContentsMargins(8, 8, 8, 8)
+        root = QHBoxLayout(central)
+        root.setSpacing(0)
+        root.setContentsMargins(0, 0, 0, 0)
 
-        # Status header
-        self._status = StatusBar()
-        self._status.start_clicked.connect(self._start_daemon)
-        self._status.stop_clicked.connect(self._stop_daemon)
-        self._status.restart_clicked.connect(self._restart_daemon)
-        root.addWidget(self._status)
-        sep_top = _sep()
-        root.addWidget(sep_top)
-
-        # Tabs
-        self._tabs = QTabWidget()
         self._tab_mixer    = MixerTab(self._cfg)
         self._tab_controls = LiveControlTab(self._cfg)
         self._tab_input    = InputTab(self._cfg)
@@ -2528,34 +2602,101 @@ class MainWindow(QMainWindow):
         self._tab_setup.open_tab.connect(self._open_tab)
         self._tab_setup.checked.connect(self._on_setup_checked)
 
-        self._tabs.addTab(self._tab_mixer,    "Mixer")
-        self._tabs.addTab(self._tab_audio,    "Audio")
-        self._tabs.addTab(self._tab_controls, "Controls")
-        self._tabs.addTab(self._tab_input,    "Input")
-        self._tabs.addTab(self._tab_nodes,    "Audio Nodes")
-        self._tabs.addTab(self._tab_mapping,  "MIDI Mapping")
-        self._tabs.addTab(self._tab_keyboard, "Key Mapping")
-        self._tabs.addTab(self._tab_settings, "Settings")
-        self._tabs.addTab(self._tab_monitor,  "Monitor")
-        self._tabs.addTab(self._tab_setup,    "Setup")
-        root.addWidget(self._tabs)
+        # Sidebar: page list on top, daemon controls at the foot
+        side = QWidget()
+        side.setFixedWidth(184)
+        side_lay = QVBoxLayout(side)
+        side_lay.setContentsMargins(12, 16, 12, 14)
+        self._nav = QListWidget()
+        self._nav.setObjectName("nav")
+        self._nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        side_lay.addWidget(self._nav, 1)
+        self._status = StatusBar()
+        self._status.start_clicked.connect(self._start_daemon)
+        self._status.stop_clicked.connect(self._stop_daemon)
+        self._status.restart_clicked.connect(self._restart_daemon)
+        side_lay.addWidget(self._status)
+        root.addWidget(side)
 
-        # Bottom bar
-        sep_bottom = _sep()
-        root.addWidget(sep_bottom)
-        bottom = QHBoxLayout()
-        btn_save    = QPushButton("💾  Save Config")
-        btn_apply   = QPushButton("💾▶  Save && Restart Daemon")
-        btn_apply.setDefault(True)
-        btn_apply.setMinimumWidth(230)      # bold "default" style is wider than the hint
+        # Page: title + save buttons, then the selected page
+        page = QWidget()
+        page.setObjectName("page")
+        page_lay = QVBoxLayout(page)
+        page_lay.setContentsMargins(24, 16, 24, 16)
+        page_lay.setSpacing(14)
+        head = QWidget()
+        head_lay = QHBoxLayout(head)
+        head_lay.setContentsMargins(0, 0, 0, 0)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        self._title = QLabel()
+        self._title.setProperty("class", "page")
+        self._about = QLabel()
+        self._about.setProperty("class", "hint")
+        self._about.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        titles.addWidget(self._title)
+        titles.addWidget(self._about)
+        head_lay.addLayout(titles, 1)
+        btn_save  = QPushButton("Save")
+        btn_apply = QPushButton("Save and restart daemon")
+        btn_apply.setProperty("variant", "primary")
+        btn_apply.setMinimumWidth(190)      # semibold is wider than the size hint
         btn_save.clicked.connect(self._save)
         btn_apply.clicked.connect(self._save_and_restart)
-        bottom.addWidget(btn_save)
-        bottom.addStretch()
-        bottom.addWidget(btn_apply)
-        root.addLayout(bottom)
+        head_lay.addWidget(btn_save, 0, Qt.AlignmentFlag.AlignTop)
+        head_lay.addWidget(btn_apply, 0, Qt.AlignmentFlag.AlignTop)
+        page_lay.addWidget(head)
+        self._stack = QStackedWidget()
+        page_lay.addWidget(self._stack, 1)
+        root.addWidget(page, 1)
 
-        self.statusBar().showMessage("Ready")
+        # (page, name, what it's for, max content width); None = gap in the list
+        self._pages: dict[QWidget, tuple[QListWidgetItem, QWidget, str, str]] = {}
+        for entry in (
+            (self._tab_mixer, "Mixer", "Cables show where sound goes. Click MAIN or AUX on an app to move it.", 0),
+            (self._tab_controls, "Controls", "Quick mutes and where AUX plays.", 760),
+            None,
+            (self._tab_audio, "Audio", "Sample rate, buffer and bit depth, and where quality is lost.", 1100),
+            (self._tab_nodes, "Audio Nodes", "Which devices are your headphones, speakers and mic.", 860),
+            None,
+            (self._tab_input, "Input", "Which MIDI port and keyboards the daemon listens to.", 860),
+            (self._tab_mapping, "MIDI Mapping", "What each note and knob does.", 860),
+            (self._tab_keyboard, "Key Mapping", "What each key does. Use evdev names such as KEY_F21.", 860),
+            (self._tab_monitor, "Monitor", "See what your device sends, to find its note and CC numbers.", 1100),
+            None,
+            (self._tab_settings, "Settings", "Volume response and on-screen messages.", 640),
+            (self._tab_setup, "Setup", "Checks what this PC needs and fixes what is missing.", 960),
+        ):
+            if entry is None:
+                gap = QListWidgetItem()
+                gap.setFlags(Qt.ItemFlag.NoItemFlags)
+                gap.setSizeHint(QSize(0, 14))
+                self._nav.addItem(gap)
+                continue
+            widget, name, about, max_w = entry
+            item = QListWidgetItem(name)
+            item.setSizeHint(QSize(0, 34))
+            self._nav.addItem(item)
+            # line content up with the page title
+            widget.layout().setContentsMargins(0, 0, 0, 0)
+            for box in widget.findChildren(QGroupBox):
+                m = box.layout().contentsMargins()
+                box.layout().setContentsMargins(0, m.top(), 0, m.bottom())
+            if widget is not self._tab_audio:          # sizes its own rows
+                for tbl in widget.findChildren(QTableWidget):
+                    tbl.verticalHeader().setDefaultSectionSize(36)
+            holder = QWidget()
+            lay = QHBoxLayout(holder)
+            lay.setContentsMargins(0, 0, 0, 0)
+            lay.addWidget(widget, 1000)
+            if max_w:
+                widget.setMaximumWidth(max_w)
+                lay.addStretch(1)
+            self._stack.addWidget(holder)
+            self._pages[widget] = (item, holder, name, about)
+        self._nav.currentItemChanged.connect(self._on_nav)
+        self._show_page(self._tab_mixer)
+
 
         # Poll daemon status every second
         self._poll_timer = QTimer()
@@ -2566,7 +2707,7 @@ class MainWindow(QMainWindow):
         # First-run / new-PC check: prompt if anything required is missing.
         self._setup_prompted = False
         if "--setup" in sys.argv:
-            self._tabs.setCurrentWidget(self._tab_setup)
+            self._show_page(self._tab_setup)
             self._setup_prompted = True
         QTimer.singleShot(300, self._tab_setup.recheck)
 
@@ -2576,12 +2717,10 @@ class MainWindow(QMainWindow):
             tab = {"mixer": self._tab_mixer, "controls": self._tab_controls,
                    "audio": self._tab_audio, "monitor": self._tab_monitor}.get(
                        self._widget, self._tab_mixer)
-            self._tabs.setCurrentWidget(tab)
-            self._tabs.tabBar().hide()
-            self._tabs.setDocumentMode(True)
-            for w in (self._status, sep_top, sep_bottom, btn_save, btn_apply, self.statusBar()):
+            self._show_page(tab)
+            for w in (side, head, self.statusBar()):
                 w.hide()
-            root.setContentsMargins(0, 0, 0, 0)
+            page_lay.setContentsMargins(8, 8, 8, 8)
             self.setMinimumSize(0, 0)
             self._setup_prompted = True
 
@@ -2592,9 +2731,19 @@ class MainWindow(QMainWindow):
 
     # ── setup / audio integration ─────────────────────────────────────────────
 
+    def _show_page(self, widget: QWidget):
+        self._nav.setCurrentItem(self._pages[widget][0])
+
+    def _on_nav(self, item, _previous=None):
+        for entry, holder, name, about in self._pages.values():
+            if entry is item:
+                self._title.setText(name)
+                self._about.setText(about)
+                self._stack.setCurrentWidget(holder)
+
     def _on_setup_checked(self, n_fail: int, n_warn: int):
-        i = self._tabs.indexOf(self._tab_setup)
-        self._tabs.setTabText(i, f"Setup ✗{n_fail}" if n_fail else ("Setup !" if n_warn else "Setup"))
+        note = f" ({n_fail} to fix)" if n_fail else f" ({n_warn} tip{'s' * (n_warn != 1)})" if n_warn else ""
+        self._pages[self._tab_setup][0].setText("Setup" + note)
         if n_fail and not self._setup_prompted:
             self._setup_prompted = True
             if QMessageBox.question(
@@ -2602,11 +2751,11 @@ class MainWindow(QMainWindow):
                     f"{n_fail} thing(s) MIDI Control needs aren't set up on this PC yet\n"
                     "(packages, virtual sinks, EQ, service…).\n\nOpen the Setup tab now?"
             ) == QMessageBox.StandardButton.Yes:
-                self._tabs.setCurrentWidget(self._tab_setup)
+                self._show_page(self._tab_setup)
 
     def _open_tab(self, which: str):
         if which == "nodes":
-            self._tabs.setCurrentWidget(self._tab_nodes)
+            self._show_page(self._tab_nodes)
 
     def _restore_aux(self, target: str):
         """After an audio restart the daemon re-links AUX to its startup
